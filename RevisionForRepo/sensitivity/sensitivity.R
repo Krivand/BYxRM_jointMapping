@@ -222,27 +222,22 @@ old = read_fit("global_mash_model")
 oldV = read_fit("null_correlation")
 cat("Archived training alpha and dimensions\n")
 print(old$alpha)
-print(old$data$alpha)
-print(dim(old$data$Bhat))
+stopifnot(old$alpha==1,nrow(old$vloglik)==166705L,all(oldV==diag(K)))
 oldg = get_fitted_g(old)
 rm(old)
 invisible(gc())
 
-# Retain both parameterizations as diagnostics for archived fits without alpha metadata.
-score = function(x) {
-  print(table(q$bin,x$call[ix],useNA='ifany'))
-  print(table(x$call[focus]))
-  sum(x$call[focus]=="discordant")
-}
-historic = lapply(0:1,function(alpha) {
-  z = posterior(E,D,oldg,oldV,alpha)
-  cat("Historical prior, alpha",alpha,"\n")
-  score(z)
-  z
-})
+historic = posterior(E,D,oldg,oldV,1)
+n_old = score(historic)
+print(table(q$bin,rowSums(is.finite(E)&is.finite(D))[ix]>=5,useNA="ifany"))
 raw = data.table(gene=rep(targets$gene,K),marker=rep(targets$marker,K),
   focus=rep(seq_len(nrow(targets)) %in% focus,K),study=rep(studies,each=nrow(E)),
   product=rep(product,each=nrow(E)),beta=c(E),se=c(D))
+raw[,archived_pm:=c(historic$pm)]
+raw[,archived_lfsr:=c(historic$lfsr)]
+raw[,archived_call:=rep(historic$call,K)]
+raw[,MKT1:=marker %in% c("chrXIV:465005","chrXIV:465187","chrXIV:478701")]
+stopifnot(uniqueN(raw[focus==TRUE & MKT1==TRUE,.(gene,marker)])==26L)
 raw[,z:=beta/se]
 raw[,direction:=sign(beta)]
 raw[,nominal:=abs(z)>qnorm(.975)]
@@ -262,6 +257,7 @@ fwrite(support,"support.tsv",sep="\t")
 fwrite(raw,"raw.tsv",sep="\t")
 fwrite(raw[focus==TRUE],"focus.tsv",sep="\t")
 
+if(n_old!=11L) stop("Archived reversal count differs from manuscript. Inspect focus.tsv before interpreting refits.")
 # Estimate the error correlation among weak, jointly measured effects.
 complete = train[rowSums(mask[train,])==K]
 stopifnot(length(complete)>500)
@@ -330,7 +326,7 @@ set.seed(20261218)
 cat("Unscaled effect-size control\n")
 control = fit(B,rep(1,K))
 score(control$post)
-res = cbind(q,archived_EE=historic[[1]]$call[ix],archived_EZ=historic[[2]]$call[ix],
+res = cbind(q,archived_EZ=historic$call[ix],
             unscaled=control$post$call[ix],scaled=adjusted$post$call[ix])
 fwrite(res,"classes.tsv",sep="\t")
 fwrite(res[scan=="ixn" & bin=="line cross"],"reversals.tsv",sep="\t")
