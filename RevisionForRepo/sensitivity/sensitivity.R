@@ -7,24 +7,32 @@ check_v = function(V) {
 # Generalized errors-in-variables slope through the origin. Profile out one
 # signed scalar per strong association. The anchor fixes the common units.
 estimate_scale = function(B, S, V, anchor) {
-    stopifnot(nrow(B) >= 30, identical(dim(B),dim(S)), all(is.finite(B)),
-              all(is.finite(S)), all(S > 0))
-    P = solve(V)
-    Y = B/S
+    ok = is.finite(B) & is.finite(S) & S>0
+    stopifnot(nrow(B)>=30, identical(dim(B),dim(S)), min(colSums(ok))>=5, min(rowSums(ok))>=2)
+    blocks = lapply(split(seq_len(nrow(B)),drop(ok %*% 2^seq_len(ncol(B)))),function(i) {
+        j = which(ok[i[1],])
+        list(j=j, P=solve(V[j,j]), Y=B[i,j,drop=FALSE]/S[i,j,drop=FALSE], inv=1/S[i,j,drop=FALSE])
+    })
     free = setdiff(seq_len(ncol(B)),anchor)
     calc = function(par) {
         a = rep(1,ncol(B))
         a[free] = exp(par)
-        T = sweep(1/S,2,a,"*")
-        W = T %*% P
-        theta = rowSums(W*Y)/rowSums(W*T)
-        R = Y - T*theta
-        RP = R %*% P
-        list(value=sum(R*RP)/nrow(B),
-             gradient=(-2*colSums(RP*T*theta)/nrow(B))[free])
+        value = 0
+        grad = numeric(ncol(B))
+        for (b in blocks) {
+            j = b$j
+            T = sweep(b$inv,2,a[j],"*")
+            W = T %*% b$P
+            theta = rowSums(W*b$Y)/rowSums(W*T)
+            R = b$Y - T*theta
+            RP = R %*% b$P
+            value = value+sum(R*RP)
+            grad[j] = grad[j]-2*colSums(RP*T*theta)
+        }
+        list(value=value/nrow(B),gradient=grad[free]/nrow(B))
     }
     # deterministic multi-start, with broad bounds used only to detect failure
-    starts = list(rep(0,length(free)), log(sqrt(colMeans(B^2)/colMeans(B^2)[anchor]))[free])
+    starts = list(rep(0,length(free)), log(sqrt(colMeans(B^2,na.rm=TRUE)/colMeans(B^2,na.rm=TRUE)[anchor]))[free])
     fits = lapply(starts,function(x) optim(pmax(log(.05),pmin(log(20),x)),
         function(p) calc(p)$value, function(p) calc(p)$gradient,
         method="L-BFGS-B", lower=rep(log(.05),length(free)), upper=rep(log(20),length(free)),
@@ -108,13 +116,37 @@ posterior = function(B,S,g,V,alpha) {
     prior = g
     prior$Ulist = lapply(g$Ulist,function(u) u[j,j,drop=FALSE])
     jj = if(length(i)==1L) rep(i,2L) else i
-    d = mash_set_data(B[jj,j,drop=FALSE],S[jj,j,drop=FALSE],V=V[j,j,drop=FALSE],alpha=alpha)
+    bb = B[jj,j,drop=FALSE]
+    ss = S[jj,j,drop=FALSE]
+    rownames(bb) = rownames(ss) = NULL
+    d = mash_set_data(bb,ss,V=V[j,j,drop=FALSE],alpha=alpha)
     f = mash(d,g=prior,fixg=TRUE,algorithm.version='R',pi_thresh=1e-10,verbose=FALSE)
     pm[i,j] = get_pm(f)[seq_along(i),,drop=FALSE]
     lfsr[i,j] = get_lfsr(f)[seq_along(i),,drop=FALSE]
   }
   stopifnot(all(is.finite(pm[obs])),all(is.finite(lfsr[obs])))
   list(pm=pm,lfsr=lfsr,call=classify(pm,lfsr,product))
+}
+
+score = function(x, bins=q$bin, index=ix, selected=focus) {
+  stopifnot(length(index)==length(bins),!anyNA(x$call[selected]))
+  print(table(bins,x$call[index],useNA="ifany"))
+  print(table(x$call[selected]))
+  sum(x$call[selected]=="discordant")
+}
+
+# Keep missing studies independent of observed sampling errors.
+masked_v = function(ok,V) {
+  out = array(V,c(ncol(ok),ncol(ok),nrow(ok)))
+  for(j in seq_len(ncol(ok))) {
+    i = which(!ok[,j])
+    if(length(i)) {
+      out[j,,i] = 0
+      out[,j,i] = 0
+      out[j,j,i] = 1
+    }
+  }
+  out
 }
 
 if ("--self-test" %in% commandArgs(trailingOnly=TRUE)) {
@@ -135,6 +167,13 @@ if ("--self-test" %in% commandArgs(trailingOnly=TRUE)) {
   B[1:100,2] = NA
   z = project_scalar(B,S,is.finite(B),V,a)
   stopifnot(max(abs(z$theta-B[,1]))<1e-8)
+  z = list(call=classify(x,p,product))
+  stopifnot(score(z,rep("bin",6),1:6,c(1,3,4))==1L)
+  Y[1:100,2] = NA
+  Y[101:200,3] = NA
+  stopifnot(max(abs(estimate_scale(Y,S,V,1)$a-a))<.04)
+  W = masked_v(is.finite(Y),V)
+  stopifnot(W[1,2,1]==0,W[2,2,1]==1,W[1,3,1]==.2,all(W[,,500]==V))
   message("Sensitivity helper tests passed")
   quit(save="no", status=0)
 }
@@ -259,23 +298,26 @@ fwrite(raw[focus==TRUE],"focus.tsv",sep="\t")
 
 if(n_old!=11L) stop("Archived reversal count differs from manuscript. Inspect focus.tsv before interpreting refits.")
 # Estimate the error correlation among weak, jointly measured effects.
-complete = train[rowSums(mask[train,])==K]
-stopifnot(length(complete)>500)
-Z = B[complete,]/S[complete,]
-maxz = function(z) Reduce(pmax,as.data.frame(abs(z)))
+Z = B[train,]/S[train,]
+maxz = function(z) {
+  z[!is.finite(z)] = 0
+  Reduce(pmax,as.data.frame(abs(z)))
+}
 weak = which(maxz(Z)<2)
 stopifnot(length(weak)>200)
-V = check_v(cor(Z[weak,]))
+print(crossprod(is.finite(Z[weak,])))
+V = check_v(cor(Z[weak,],use="pairwise.complete.obs"))
 print(round(V,3))
+train_v = masked_v(mask[train,],V)
 anchor = match("AlbertAlt_2018",studies)
 stopifnot(!is.na(anchor))
-strong_rows = function(Y) complete[maxz(Y[complete,]/S[complete,])>=3]
+strong_rows = function(Y) train[maxz(Y[train,]/S[train,])>=3]
 strong = strong_rows(B)
 a = estimate_scale(B[strong,],S[strong,],V,anchor)$a
 print(a)
 for (cut in c(4,5,8)) {
-  i = complete[maxz(Z)>=cut]
-  if(length(i)>=30) print(try(estimate_scale(B[i,],S[i,],V,anchor)$a))
+  i = train[maxz(Z)>=cut]
+  if(length(i)>=30 && min(colSums(mask[i,]))>=5) print(try(estimate_scale(B[i,],S[i,],V,anchor)$a))
 }
 pairs = rbindlist(combn(seq_len(K),2,function(j) {
   i = train[mask[train,j[1]] & mask[train,j[2]]]
@@ -306,11 +348,11 @@ fit = function(Y,scale) {
   y = sweep(Y,2,scale,"/")
   s = sweep(S,2,scale,"/")
   stopifnot(max(abs(y[mask]/s[mask]-Y[mask]/S[mask]))<1e-8)
-  d = mash_set_data(y[strong,],s[strong,],V=V,alpha=0)
+  d = mash_set_data(y[strong,],s[strong,],V=train_v[,,strong,drop=FALSE],alpha=0)
   pc = cov_pca(d,npc=5)
   U = c(cov_canonical(d),pc,cov_ed(d,pc))
   # Handle unmeasured studies as missing, never as precise zero effects.
-  full = mash_set_data(y[train,],s[train,],V=V,alpha=0)
+  full = mash_set_data(y[train,],s[train,],V=train_v,alpha=0)
   f = mash(full,Ulist=U,outputlevel=1,verbose=FALSE)
   g = get_fitted_g(f)
   stopifnot(abs(sum(g$pi)-1)<1e-6)
