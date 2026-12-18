@@ -149,6 +149,61 @@ masked_v = function(ok,V) {
   out
 }
 
+# Marginalize over missing studies before evaluating each likelihood.
+# Fit a single mixture across all patterns, keeping the same component order.
+group_likelihood = function(y,s,V,expanded,likelihood) {
+  ok = is.finite(y) & is.finite(s) & s>0
+  patterns = split(seq_len(nrow(y)),drop(ok %*% 2^seq_len(ncol(y))))
+  L = matrix(NA_real_,nrow(y),length(expanded))
+  for (i in patterns) {
+    j = which(ok[i[1],])
+    u = lapply(expanded,function(x) x[j,j,drop=FALSE])
+    rows = if(length(i)==1L) rep(i,2L) else i
+    ell = likelihood(y[rows,j,drop=FALSE],s[rows,j,drop=FALSE],V[j,j,drop=FALSE],u)
+    stopifnot(identical(dim(ell),c(length(rows),length(expanded))))
+    L[i,] = exp(ell[seq_along(i),,drop=FALSE])
+  }
+  stopifnot(all(is.finite(L)),all(rowSums(L)>0))
+  L
+}
+
+mash_loglik = function(y,s,V,u) {
+  rownames(y) = rownames(s) = NULL
+  d = mash_set_data(y,s,V=V,alpha=0)
+  mashr:::calc_relative_lik_matrix(d,u,algorithm.version="Rcpp")$loglik_matrix
+}
+
+estimate_prior = function(y,s,V,U,validate=FALSE) {
+  grid = mashr:::autoselect_grid(mash_set_data(y,s,alpha=0),sqrt(2))
+  U = mashr:::normalize_Ulist(U)
+  expanded = mashr:::expand_cov(U,grid,TRUE)
+  if(validate) {
+    # Compare the grouped likelihood to direct Gaussian densities for
+    # each measurement pattern, including the point mass.
+    ids = drop(is.finite(y) %*% 2^seq_len(ncol(y)))
+    i = which(!duplicated(ids))
+    sample_u = expanded[unique(round(seq(1,length(expanded),length.out=8)))]
+    L0 = group_likelihood(y[i,,drop=FALSE],s[i,,drop=FALSE],V,sample_u,mash_loglik)
+    for(k in seq_along(i)) {
+      j = which(is.finite(y[i[k],]))
+      obs = y[i[k],j]
+      err = V[j,j]*tcrossprod(s[i[k],j])
+      ll = vapply(sample_u,function(u) {
+        R = chol(err+u[j,j])
+        -sum(log(diag(R)))-sum(forwardsolve(t(R),obs)^2)/2
+      },numeric(1))
+      stopifnot(max(abs(exp(ll-max(ll))-L0[k,]/max(L0[k,])))<1e-6)
+    }
+    cat("Checked Gaussian likelihoods for",length(i),"measurement patterns\n")
+  }
+  L = group_likelihood(y,s,V,expanded,mash_loglik)
+  prior = c(10,rep(1,ncol(L)-1))
+  weights = mashr:::optimize_pi(L,prior=prior,optmethod="mixSQP",control=list())
+  stopifnot(length(weights)==length(expanded),all(is.finite(weights)),min(weights)>=0)
+  names(weights) = names(expanded)
+  list(Ulist=U,grid=grid,usepointmass=TRUE,pi=weights)
+}
+
 if ("--self-test" %in% commandArgs(trailingOnly=TRUE)) {
   set.seed(122)
   product = c("mRNA","mRNA","protein","protein")
@@ -174,6 +229,27 @@ if ("--self-test" %in% commandArgs(trailingOnly=TRUE)) {
   stopifnot(max(abs(estimate_scale(Y,S,V,1)$a-a))<.04)
   W = masked_v(is.finite(Y),V)
   stopifnot(W[1,2,1]==0,W[2,2,1]==1,W[1,3,1]==.2,all(W[,,500]==V))
+  Y[500,1:2] = NA
+  U = list(diag(4)*0,diag(4),tcrossprod(a))
+  density = function(y,s,v,u) {
+    t(vapply(seq_len(nrow(y)),function(i) {
+      vapply(u,function(w) {
+        C = w + v*tcrossprod(s[i,])
+        -log(det(C))/2 - sum(y[i,]*solve(C,y[i,]))/2
+      },numeric(1))
+    },numeric(length(u))))
+  }
+  test_rows = c(1,2,102,205,103,500)
+  L = group_likelihood(Y[test_rows,],S[test_rows,],V,U,density)
+  for(k in seq_along(test_rows)) {
+    i = test_rows[k]
+    j = which(is.finite(Y[i,]))
+    ref = vapply(U,function(u) {
+      R = chol(u[j,j]+V[j,j]*tcrossprod(S[i,j]))
+      -sum(log(diag(R)))-sum(forwardsolve(t(R),Y[i,j])^2)/2
+    },numeric(1))
+    stopifnot(max(abs(L[k,]/max(L[k,])-exp(ref-max(ref))))<1e-8)
+  }
   message("Sensitivity helper tests passed")
   quit(save="no", status=0)
 }
@@ -308,7 +384,7 @@ stopifnot(length(weak)>200)
 print(crossprod(is.finite(Z[weak,])))
 V = check_v(cor(Z[weak,],use="pairwise.complete.obs"))
 print(round(V,3))
-train_v = masked_v(mask[train,],V)
+
 anchor = match("AlbertAlt_2018",studies)
 stopifnot(!is.na(anchor))
 strong_rows = function(Y) train[maxz(Y[train,]/S[train,])>=3]
@@ -343,18 +419,15 @@ for (i in seq_len(nrow(pairs))) {
 }
 dev.off()
 
-fit = function(Y,scale) {
+fit = function(Y,scale,validate=FALSE) {
   strong = strong_rows(Y)
   y = sweep(Y,2,scale,"/")
   s = sweep(S,2,scale,"/")
   stopifnot(max(abs(y[mask]/s[mask]-Y[mask]/S[mask]))<1e-8)
-  d = mash_set_data(y[strong,],s[strong,],V=train_v[,,strong,drop=FALSE],alpha=0)
+  d = mash_set_data(y[strong,],s[strong,],V=masked_v(mask[strong,],V),alpha=0)
   pc = cov_pca(d,npc=5)
   U = c(cov_canonical(d),pc,cov_ed(d,pc))
-  # Handle unmeasured studies as missing, never as precise zero effects.
-  full = mash_set_data(y[train,],s[train,],V=train_v,alpha=0)
-  f = mash(full,Ulist=U,outputlevel=1,verbose=FALSE)
-  g = get_fitted_g(f)
+  g = estimate_prior(y[train,],s[train,],V,U,validate)
   stopifnot(abs(sum(g$pi)-1)<1e-6)
   z = posterior(y[ev,],s[ev,],g,V,0)
   list(post=z,g=g)
@@ -362,7 +435,7 @@ fit = function(Y,scale) {
 
 set.seed(20261218)
 cat("Rescaled fit\n")
-adjusted = fit(B,a)
+adjusted = fit(B,a,validate=TRUE)
 score(adjusted$post)
 set.seed(20261218)
 cat("Unscaled effect-size control\n")
