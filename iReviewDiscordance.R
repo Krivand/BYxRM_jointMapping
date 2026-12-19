@@ -318,7 +318,7 @@ design = function(pairs,dat) {
   w = -residual/sum(residual^2)
   stopifnot(max(abs(crossprod(X,w)))<1e-8,abs(sum(w*pairs$cross)+1)<1e-8)
   dyad = with(pairs,paste(pmin(query,target),pmax(query,target),sep="/"))
-  stopifnot(all(table(dyad)==2))
+  stopifnot(all(table(dyad) %in% 1:2),!anyDuplicated(pairs[c("query","target")]))
   list(pairs=pairs,w=w,X=X,dyad=dyad,avg=avg)
 }
 
@@ -336,7 +336,7 @@ calibrate = function(d,dat,scale) {
   reversed = pt(-tcrit,df,ncp=delta)
   stopifnot(all(is.finite(shared+absent+reversed)),all(shared>=absent-1e-8),
             all(reversed<=absent+1e-8))
-  # Fit an overall retention probability from the 42 same-product pairs only.
+  # Fit an overall retention probability from the retained same-product pairs only.
   # Apply it to signal above the chance floor. Reversal retains the opposite tail.
   raw = d$avg(shared)
   floor_p = d$avg(absent)
@@ -411,7 +411,27 @@ summarize = function(x,a,scale) {
 }
 
 
+# Apply the minimum separately to each direction after Figure 3 exclusions.
+restrict_pairs = function(pairs,dat,minimum) {
+  counts = tabulate(dat$pair,nbins=nrow(pairs))
+  keep = which(counts>=minimum)
+  ids = match(dat$pair,keep)
+  dat = dat[!is.na(ids),,drop=FALSE]
+  dat$pair = ids[!is.na(ids)]
+  stopifnot(all(tabulate(dat$pair,nbins=length(keep))==counts[keep]))
+  list(pairs=pairs[keep,,drop=FALSE],dat=dat)
+}
+minimum = as.integer(Sys.getenv("MIN_QUERY_QTLS","1"))
+stopifnot(minimum %in% c(1L,10L))
+filtered = restrict_pairs(pairs,dat,minimum)
+pairs = filtered$pairs
+dat = filtered$dat
+rm(filtered)
 d = design(pairs,dat)
+cat("Minimum query QTLs",minimum,"directed comparisons",nrow(pairs),"\n")
+print(table(table(d$dyad)))
+if(minimum==10L) stopifnot(nrow(pairs)==84L,sum(pairs$cross)==45L,min(d$pairs$n)>=10L)
+if(minimum==1L) stopifnot(nrow(pairs)==90L,all(table(d$dyad)==2L))
 cat("Observed rediscovery by direction\n")
 print(aggregate(observed~from+to,d$pairs,mean))
 print(summary(d$pairs$n))
@@ -422,7 +442,7 @@ for (k in 1:2) {
   scale = c(1,.8)[k]
   a = calibrate(d,dat,scale)
   # Verify upper-tail calculation against the published workflow on every pair.
-  for(j in 1:90) {
+  for(j in seq_len(nrow(pairs))) {
     i = which(dat$pair==j)
     ref = same_direction_detection(dat$r[i]*scale,dat$n[i[1]],dat$lod[i])
     stopifnot(abs(mean(ref)-a$diag$raw[j])<1e-7)
@@ -443,9 +463,10 @@ for (k in 1:2) {
 }
 all_curves = do.call(rbind,curves)
 stopifnot(nrow(all_curves)==1212L)
+all_curves$min_query_qtls = minimum
 tab = do.call(rbind,lapply(split(all_curves,interaction(all_curves$scale,all_curves$noise,all_curves$scenario)),function(x) {
   i = which(x$power>=.8)[1]
-  data.frame(x[1,c("scale","noise","scenario","retention","observed_deficit","p","cutoff")],
+  data.frame(x[1,c("min_query_qtls","scale","noise","scenario","retention","observed_deficit","p","cutoff")],
     null_rate=x$power[1],f80=x$fraction[i],at_f80=x$power[i],power_at_100=tail(x$power,1))
 }))
 print(tab,row.names=FALSE)
